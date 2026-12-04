@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log"
 	"net/netip"
 	"os"
@@ -107,12 +108,18 @@ type epState struct {
 }
 
 type peerState struct {
-	addr     string
-	st       *stream
-	eps      map[string]*epState
-	lastTS   uint64 // timestamp of the last accepted handshake start
-	boot     uint32 // the other device's boot id (from the handshake)
-	heard    bool   // it knows our boot id: sent us session data or answered our handshake
+	addr   string
+	st     *stream
+	eps    map[string]*epState
+	lastTS uint64 // timestamp of the last accepted handshake start
+	boot   uint32 // the other device's boot id (from the handshake)
+	heard  bool   // it knows our boot id: sent us session data or answered our handshake
+	// bootOut: the boot id we tell this device instead of the node's (0 — the node's): a pair
+	// started afresh after a stall (resetPairLocked); stallAt: when that last happened
+	bootOut uint32
+	stallAt time.Time
+	// dropLog: the last log of each reason for dropped input (dropLocked)
+	dropLog  map[string]*dropStat
 	lastInit time.Time
 	// the direct roads were last tried while the session ran over a relay or an application road
 	lastProbe time.Time
@@ -188,7 +195,11 @@ type Node struct {
 	// tries and nothing from the device for 10 s. A loss may be told by both. What the
 	// application sends the device meanwhile is still queued, as always, and goes if it comes
 	// back; OnGone is the sign to stop counting on that.
-	OnGone  func(peer string)
+	OnGone func(peer string)
+	// Logf receives the library's diagnostics: a pair started afresh after a stall, incoming
+	// parts thrown away (at most once in 10 s for each reason and device, with how many).
+	// It runs on a goroutine of its own and must not wait for the Node. nil — log.Printf.
+	Logf    func(format string, args ...any)
 	onRoute func(peer string, r RouteInfo) // OnRoute (route.go)
 	// NoCompression turns compression off for what we send (benchmarks, debugging).
 	NoCompression bool
@@ -1012,6 +1023,8 @@ func (n *Node) onDataLocked(now time.Time, pkt []byte, from Endpoint) {
 		if h := n.hs[u32(pkt[1:5])]; h != nil && !h.pair && len(h.early) < 16 {
 			h.early = append(h.early, earlyPacket{append([]byte(nil), pkt...), from})
 			return
+		} else if h != nil && !h.pair {
+			n.dropPeerLocked(h.peer, now, "early data overflow", "16 packets already held for a handshake still waiting for its reply")
 		}
 		k := from.key()
 		if now.Sub(n.resetAt[k]) >= 5*time.Second {
@@ -1022,7 +1035,12 @@ func (n *Node) onDataLocked(now time.Time, pkt []byte, from Endpoint) {
 	}
 	cnt := uint64(u32(pkt[5:9]))
 	plain, err := s.recv.Decrypt(nil, cnt, pkt[:dataHeader], pkt[dataHeader:])
-	if err != nil || !s.win.accept(cnt) {
+	if err != nil {
+		n.dropPeerLocked(s.peer, now, "decrypt failed", "session %d counter %d: %v", s.local, cnt, err)
+		return
+	}
+	if !s.win.accept(cnt) {
+		n.dropPeerLocked(s.peer, now, "replay window", "session %d counter %d already seen or too old", s.local, cnt)
 		return
 	}
 	s.lastRecv = now
@@ -1074,7 +1092,7 @@ func (n *Node) onInitLocked(now time.Time, pkt []byte, from Endpoint) {
 	}
 	ps.lastTS = ts
 	local := n.newIndexLocked()
-	resp, cs1, cs2, err := hs.WriteMessage(nil, binary.BigEndian.AppendUint32(nil, n.boot))
+	resp, cs1, cs2, err := hs.WriteMessage(nil, binary.BigEndian.AppendUint32(nil, n.bootFor(ps)))
 	if err != nil || cs1 == nil {
 		return
 	}
@@ -1092,6 +1110,8 @@ func (n *Node) onInitLocked(now time.Time, pkt []byte, from Endpoint) {
 	// unacknowledged, it comes again in the session
 	if len(payload) > 12 && ps.heard {
 		_ = ps.st.receive(now, payload[12:], func(msg []byte, zip bool, st uint64) { n.inboundLocked(peer, msg, zip, st) })
+	} else if len(payload) > 12 {
+		n.dropLocked(ps, now, "first data before our boot id was heard", "%d bytes of first data in a handshake from a device that has not heard our boot id", len(payload)-12)
 	}
 	n.sendInfoLocked(peer)
 }
@@ -1315,21 +1335,25 @@ func (n *Node) sendInfoLocked(peer string) {
 func (n *Node) messageLocked(peer string, msg []byte, stream uint64) {
 	var a []cbor.RawMessage
 	if cbor.Unmarshal(msg, &a) != nil || len(a) < 2 {
+		n.dropPeerLocked(peer, time.Now(), "message malformed", "%d bytes, not a message", len(msg))
 		return
 	}
 	var kind int
 	if cbor.Unmarshal(a[0], &kind) != nil {
+		n.dropPeerLocked(peer, time.Now(), "message malformed", "%d bytes, no kind", len(msg))
 		return
 	}
 	ps := n.peerLocked(peer)
 	switch kind {
 	case 0: // call
 		if len(a) < 4 {
+			n.dropPeerLocked(peer, time.Now(), "message malformed", "call of %d fields", len(a))
 			return
 		}
 		var id uint64
 		var tool, method int
 		if cbor.Unmarshal(a[1], &id) != nil || cbor.Unmarshal(a[2], &tool) != nil || cbor.Unmarshal(a[3], &method) != nil {
+			n.dropPeerLocked(peer, time.Now(), "message malformed", "call with a bad id, tool or method")
 			return
 		}
 		if tool != 0 {
@@ -1570,6 +1594,7 @@ func (n *Node) peerLocked(peer string) *peerState {
 		}
 		ps = &peerState{addr: peer, st: newStream(), eps: map[string]*epState{}, calls: map[uint64]chan callResult{},
 			sysCalls: map[uint64]bool{}}
+		ps.st.drop = func(now time.Time, reason, detail string) { n.dropLocked(ps, now, reason, "%s", detail) }
 		n.peers[peer] = ps
 	}
 	return ps
@@ -1774,7 +1799,7 @@ func (n *Node) startInitLocked(now time.Time, peer string, ps *peerState, first 
 		return
 	}
 	payload := binary.BigEndian.AppendUint64(nil, uint64(now.UnixNano()))
-	payload = binary.BigEndian.AppendUint32(payload, n.boot)
+	payload = binary.BigEndian.AppendUint32(payload, n.bootFor(ps))
 	payload = append(payload, first...)
 	msg1, _, _, err := hs.WriteMessage(nil, payload)
 	if err != nil {
@@ -1811,6 +1836,13 @@ func (n *Node) pumpLocked(now time.Time) {
 		if !ps.st.idle() && now.Sub(s.lastRecv) > 10*time.Second && n.stuckLocked(ps) {
 			delete(n.current, peer)
 			n.goneLocked(peer)
+			continue
+		}
+		// the device is heard but our parts are not acknowledged for 10 s: the delivery state of
+		// the pair is out of step; what a restart does, for this pair only
+		if !ps.st.idle() && n.stuckLocked(ps) && !ps.st.progress.IsZero() &&
+			now.Sub(ps.st.progress) > stallAfter && now.Sub(ps.stallAt) >= stallGap {
+			n.resetPairLocked(now, peer, ps)
 			continue
 		}
 		if c := n.candidatesLocked(peer, ps, now, false); len(c) == 1 {
@@ -1888,6 +1920,99 @@ func (n *Node) goneLocked(peer string) {
 	if on := n.OnGone; on != nil {
 		n.goLocked(func() { on(peer) })
 	}
+}
+
+const (
+	stallAfter = 10 * time.Second // no part acknowledged for this long (and tried 4 times): reset the pair
+	stallGap   = 30 * time.Second // and not again sooner than this for a device
+	dropEvery  = 10 * time.Second // a reason for dropped input is logged this often at most
+)
+
+// bootFor is the boot id we tell a device: the node's, or the one chosen after a stall.
+func (n *Node) bootFor(ps *peerState) uint32 {
+	if ps != nil && ps.bootOut != 0 {
+		return ps.bootOut
+	}
+	return n.boot
+}
+
+// resetPairLocked does for one device what our restart would: a new boot id for it, delivery
+// to and from it from zero, sessions with it dropped. The device sees the boot id change in
+// our next handshake and resets its side too; nothing extra goes on the wire. Delivery and
+// what we send is kept (renumbered, replies dropped, as after any restart); OnGone is not
+// called: the device is heard, and OnHello follows with the new session.
+func (n *Node) resetPairLocked(now time.Time, peer string, ps *peerState) {
+	old := n.bootFor(ps)
+	boot := old
+	for boot == old || boot == 0 || boot == n.boot {
+		boot = binary.BigEndian.Uint32(randBytes(4))
+	}
+	n.logf("p2pact: %s: delivery stalled (no part acknowledged for %v, the device is heard); starting the pair afresh, boot id %08x -> %08x",
+		shortAddr(peer), now.Sub(ps.st.progress).Round(time.Second), old, boot)
+	ps.bootOut, ps.stallAt = boot, now
+	ps.heard = false // it has not heard the new boot id: first data of its handshake waits (spec §4.2)
+	ps.st.reset()
+	for idx, s := range n.sessions { // data on an old session would be numbered for the old boot
+		if s.peer == peer {
+			delete(n.sessions, idx)
+		}
+	}
+	for idx, h := range n.hs { // handshakes under way carry the old boot id
+		if !h.pair && h.peer == peer {
+			delete(n.hs, idx)
+		}
+	}
+	delete(n.current, peer)
+	ps.lastInit = time.Time{}
+	n.wakeLocked()
+}
+
+func shortAddr(a string) string {
+	if len(a) > 12 {
+		return a[:12]
+	}
+	return a
+}
+
+// logf logs through Logf (log.Printf if unset), on a goroutine of its own.
+func (n *Node) logf(format string, args ...any) {
+	f := n.Logf
+	if f == nil {
+		f = log.Printf
+	}
+	n.goLocked(func() { f(format, args...) })
+}
+
+// dropStat counts input dropped for one reason since it was last logged.
+type dropStat struct {
+	at time.Time
+	n  int
+}
+
+// dropLocked logs why an incoming part or packet from a device was thrown away: once in
+// dropEvery for each reason and device, with how many were dropped since.
+func (n *Node) dropLocked(ps *peerState, now time.Time, reason, format string, args ...any) {
+	if ps == nil {
+		return
+	}
+	if ps.dropLog == nil {
+		ps.dropLog = map[string]*dropStat{}
+	}
+	d := ps.dropLog[reason]
+	if d == nil {
+		d = &dropStat{}
+		ps.dropLog[reason] = d
+	}
+	d.n++
+	if !d.at.IsZero() && now.Sub(d.at) < dropEvery {
+		return
+	}
+	n.logf("p2pact: %s: dropped input: %s: %s (%d since the last log)", shortAddr(ps.addr), reason, fmt.Sprintf(format, args...), d.n)
+	d.at, d.n = now, 0
+}
+
+func (n *Node) dropPeerLocked(peer string, now time.Time, reason, format string, args ...any) {
+	n.dropLocked(n.peers[peer], now, reason, format, args...)
 }
 
 func (n *Node) stuckLocked(ps *peerState) bool {
@@ -2100,6 +2225,8 @@ func (n *Node) drainLocked(peer string, ps *peerState) {
 		ps.waiting = ps.waiting[1:]
 		if err == nil {
 			n.messageLocked(peer, plain, w.stream)
+		} else {
+			n.dropLocked(ps, time.Now(), "message undecodable", "%d bytes: %v", len(w.msg), err)
 		}
 	}
 	ps.waiting = nil

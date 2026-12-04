@@ -3,6 +3,7 @@ package p2pact
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 )
@@ -104,6 +105,27 @@ type stream struct {
 	streams map[uint64]*rstream
 	ackDue  time.Time // when to ack (zero — nothing to ack)
 	unacked int       // parts received since our last ack
+
+	// progress: when a part of ours was last acknowledged, or went into flight with none in
+	// flight (zero — not yet): delivery that waits long past it, while the other device is
+	// heard, is out of step (Node.pumpLocked starts the pair afresh)
+	progress time.Time
+	// drop, if set, is told of every incoming part or packet thrown away (the Node rate-limits
+	// and logs them); detail is for the log
+	drop func(now time.Time, reason, detail string)
+}
+
+// dropped reports a thrown-away incoming part or packet.
+func (s *stream) dropped(now time.Time, reason, format string, args ...any) {
+	if s.drop != nil {
+		s.drop(now, reason, fmt.Sprintf(format, args...))
+	}
+}
+
+// short reports a truncated packet and returns errShort.
+func (s *stream) short(now time.Time, what string) error {
+	s.dropped(now, "short "+what, "truncated %s", what)
+	return errShort
 }
 
 type rpart struct {
@@ -273,6 +295,7 @@ func (s *stream) reset() {
 	sort.Slice(pending, func(i, j int) bool { return pending[i].seq < pending[j].seq })
 	pending = append(pending, s.queue...)
 	s.next, s.inflight, s.queue, s.inflightBytes = 1, map[uint32]*part{}, nil, 0
+	s.progress = time.Time{}
 	s.resetRecv()
 	// the path may be another one now: measure it afresh (a stale minimum round trip would
 	// read every round trip as a queue, or every ack of a retransmission as a real one)
@@ -339,6 +362,9 @@ func (s *stream) nextPacket(now time.Time, forceAck bool) (plain []byte, retry b
 	} else if len(s.queue) > 0 && s.canSend() && (lowest == 0 || s.queue[0].seq-lowest < gotMax) {
 		p = s.queue[0]
 		s.queue = s.queue[1:]
+		if len(s.inflight) == 0 {
+			s.progress = now
+		}
 		s.inflight[p.seq] = p
 		s.inflightBytes += int64(len(p.data))
 	}
@@ -421,18 +447,19 @@ func keepalive() []byte { return []byte{fOnce} }
 // message as it becomes deliverable (zip — compressed; stream — the stream it came on).
 func (s *stream) receive(now time.Time, b []byte, deliver func(msg []byte, zip bool, stream uint64)) error {
 	if len(b) == 0 {
+		s.dropped(now, "empty packet", "empty data packet")
 		return errors.New("empty packet")
 	}
 	flags, b := b[0], b[1:]
 	if flags&fAck != 0 {
 		upto, n := binary.Uvarint(b)
 		if n <= 0 {
-			return errShort
+			return s.short(now, "ack")
 		}
 		b = b[n:]
 		count, n := binary.Uvarint(b)
 		if n <= 0 || count > 64 {
-			return errShort
+			return s.short(now, "ack")
 		}
 		b = b[n:]
 		done := 0
@@ -478,6 +505,7 @@ func (s *stream) receive(now time.Time, b []byte, deliver func(msg []byte, zip b
 			}
 			delete(s.inflight, seq)
 			s.inflightBytes -= int64(len(p.data))
+			s.progress = now
 			done++
 		}
 		for seq := range s.inflight {
@@ -489,11 +517,11 @@ func (s *stream) receive(now time.Time, b []byte, deliver func(msg []byte, zip b
 		for i := uint64(0); i < count; i++ {
 			gap, k := binary.Uvarint(b)
 			if k <= 0 {
-				return errShort
+				return s.short(now, "ack range")
 			}
 			run, m := binary.Uvarint(b[k:])
 			if m <= 0 || run > gotMax {
-				return errShort
+				return s.short(now, "ack range")
 			}
 			b = b[k+m:]
 			start := cursor + gap
@@ -537,18 +565,18 @@ func (s *stream) receive(now time.Time, b []byte, deliver func(msg []byte, zip b
 	}
 	seq64, n := binary.Uvarint(b)
 	if n <= 0 {
-		return errShort
+		return s.short(now, "part number")
 	}
 	b = b[n:]
 	r := &rpart{more: flags&fMore != 0, zip: flags&fZip != 0}
 	if flags&fFirst != 0 {
 		st, k := binary.Uvarint(b)
 		if k <= 0 {
-			return errShort
+			return s.short(now, "part stream")
 		}
 		num, m := binary.Uvarint(b[k:])
 		if m <= 0 {
-			return errShort
+			return s.short(now, "part stream")
 		}
 		b = b[k+m:]
 		r.first, r.streamed, r.stream, r.num = true, true, st, num
@@ -564,8 +592,13 @@ func (s *stream) receive(now time.Time, b []byte, deliver func(msg []byte, zip b
 	if s.unacked++; s.unacked >= 2 || seq != s.recvAck {
 		s.ackDue = now
 	}
-	if seq < s.recvAck || s.got[seq] != nil || seq-s.recvAck >= gotMax {
-		return nil // duplicate (just ack), or too far ahead
+	if seq < s.recvAck || s.got[seq] != nil {
+		s.dropped(now, "part duplicate", "seq=%d recvAck=%d diff=%d", seq, s.recvAck, int64(seq)-int64(s.recvAck))
+		return nil // duplicate (just ack)
+	}
+	if seq-s.recvAck >= gotMax {
+		s.dropped(now, "part beyond window", "seq=%d recvAck=%d diff=%d", seq, s.recvAck, int64(seq)-int64(s.recvAck))
+		return nil // too far ahead
 	}
 	r.data = append([]byte(nil), b...)
 	s.got[seq] = r
